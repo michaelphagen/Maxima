@@ -161,6 +161,28 @@ fn home_dir() -> Result<PathBuf, NativeError> {
     Ok(wine_prefix_dir()?.join("drive_c/users/steamuser"))
 }
 
+/// The files one `<include>` of a game's cloud save criteria names. An entry is a glob, or a folder: EA lists folders
+/// as "%Documents%/Electronic Arts/Dead Space/", meaning every file under it. Matching that as a glob gave only the
+/// folder itself, which was skipped, so nothing was ever uploaded for such a game.
+fn include_files(path: &Path) -> Result<Vec<PathBuf>, CloudSyncError> {
+    let mut out = Vec::new();
+    for found in glob::glob(path.safe_str()?)? {
+        let found = found?;
+        if found.is_dir() {
+            let under = found.join("**").join("*");
+            for f in glob::glob(under.safe_str()?)? {
+                let f = f?;
+                if f.is_file() {
+                    out.push(f);
+                }
+            }
+        } else if found.is_file() {
+            out.push(found);
+        }
+    }
+    Ok(out)
+}
+
 fn substitute_paths<P: AsRef<str>>(path: P) -> Result<PathBuf, NativeError> {
     let mut result = PathBuf::new();
     let path_str = path.as_ref();
@@ -644,14 +666,10 @@ impl CloudSyncClient {
             let criteria: CloudSyncSaveFileCriteria = quick_xml::de::from_str(config)?;
             for include in criteria.include {
                 let path = substitute_paths(include.value)?;
-                let paths = glob::glob(path.safe_str()?)?;
-                for path in paths {
-                    let path = path?;
-                    if path.is_dir() {
-                        continue;
+                for path in include_files(&path)? {
+                    if !allowed_files.contains(&path) {
+                        allowed_files.push(path);
                     }
-
-                    allowed_files.push(path);
                 }
             }
         } else {
@@ -703,6 +721,20 @@ mod tests {
     use crate::core::{auth::storage::AuthStorage, library::GameLibrary};
 
     use super::*;
+
+    #[test]
+    fn a_folder_include_takes_the_files_under_it() {
+        let dir = std::env::temp_dir().join(format!("maxima-include-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Dead Space/sub")).unwrap();
+        std::fs::write(dir.join("Dead Space/ds_slot_01.deadspacesaved"), b"save").unwrap();
+        std::fs::write(dir.join("Dead Space/sub/extra.dat"), b"x").unwrap();
+        let mut got = include_files(&dir.join("Dead Space/")).unwrap();
+        got.sort();
+        assert_eq!(got, vec![dir.join("Dead Space/ds_slot_01.deadspacesaved"), dir.join("Dead Space/sub/extra.dat")]);
+        let got = include_files(&dir.join("Dead Space/*.deadspacesaved")).unwrap();   // a glob still works as before
+        assert_eq!(got, vec![dir.join("Dead Space/ds_slot_01.deadspacesaved")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn read_files() -> Result<(), CloudSyncError> {
