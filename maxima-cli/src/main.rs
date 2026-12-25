@@ -8,6 +8,8 @@ use regex::Regex;
 
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
+mod machine;
+
 #[cfg(windows)]
 use is_elevated::is_elevated;
 
@@ -67,7 +69,38 @@ enum Mode {
         #[arg(long)]
         login: Option<String>,
     },
-    ListGames,
+    ListGames {
+        /// Print the library as one JSON object instead of a table
+        #[arg(long)]
+        json: bool,
+
+        /// With --json, also look up cover and background art for each game
+        #[arg(long)]
+        images: bool,
+    },
+    /// Print whether an account is signed in, as JSON. Never opens a browser
+    Status,
+    /// Sign in. Prints the sign-in address as JSON, then waits for the code
+    /// on http://127.0.0.1:31033/auth?code=...
+    Login {
+        /// Also open the sign-in address in the default browser
+        #[arg(long)]
+        open_browser: bool,
+    },
+    /// Forget the signed-in account
+    Logout,
+    /// Print the download and disk size of a game's live build, as JSON
+    InstallInfo {
+        slug: String,
+    },
+    /// Install or resume a game without prompts, printing progress as JSON
+    Install {
+        slug: String,
+
+        /// Folder the game's files go in (absolute)
+        #[arg(long)]
+        path: PathBuf,
+    },
     LocateGame {
         path: String,
     },
@@ -124,14 +157,44 @@ struct Args {
     login: Option<String>,
 }
 
+/// Commands another launcher drives. They answer in JSON, never prompt, and
+/// never start a sign-in on their own.
+fn is_machine_mode(mode: &Option<Mode>) -> bool {
+    matches!(
+        mode,
+        Some(
+            Mode::Status
+                | Mode::Login { .. }
+                | Mode::Logout
+                | Mode::InstallInfo { .. }
+                | Mode::Install { .. }
+                | Mode::ListGames { json: true, .. }
+        )
+    )
+}
+
 #[tokio::main]
 async fn main() {
-    let result = startup().await;
+    let args = Args::parse();
+    let machine_mode = is_machine_mode(&args.mode);
+    let result = startup(args).await;
 
     if let Some(e) = result.err() {
         match std::env::var("RUST_BACKTRACE") {
             Ok(_) => error!("{}:\n{}", e, e.backtrace().to_string()),
             Err(_) => error!("{}: {}", e, e.root_cause()),
+        }
+
+        if machine_mode {
+            let message = e.to_string();
+            let cause = e.root_cause().to_string();
+            let message = if cause == message {
+                message
+            } else {
+                format!("{}: {}", message, cause)
+            };
+            machine::emit_error("failed", &message);
+            std::process::exit(1);
         }
     }
 }
@@ -212,9 +275,7 @@ pub async fn login_flow(login_override: Option<String>) -> Result<TokenResponse>
     Ok(token_res?)
 }
 
-async fn startup() -> Result<()> {
-    let args = Args::parse();
-
+async fn startup(args: Args) -> Result<()> {
     init_logger();
 
     info!("Starting Maxima...");
@@ -241,6 +302,18 @@ async fn startup() -> Result<()> {
         .build()?;
 
     let maxima_arc = Maxima::new_with_options(options).await?;
+
+    match args.mode {
+        Some(Mode::Status) => return machine::status(maxima_arc).await,
+        Some(Mode::Login { open_browser }) => return machine::login(maxima_arc, open_browser).await,
+        Some(Mode::Logout) => return machine::logout(maxima_arc).await,
+        _ => {}
+    }
+
+    if is_machine_mode(&args.mode) && !machine::is_logged_in(&maxima_arc).await? {
+        machine::emit_error("not_logged_in", "No EA account is signed in");
+        std::process::exit(2);
+    }
 
     if !skip_login {
         let maxima = maxima_arc.lock().await;
@@ -300,7 +373,13 @@ async fn startup() -> Result<()> {
 
             start_game(&offer_id, game_path, game_args, login, maxima_arc.clone()).await
         }
-        Mode::ListGames => list_games(maxima_arc.clone()).await,
+        Mode::ListGames { json: true, images } => {
+            machine::list_games(maxima_arc.clone(), images).await
+        }
+        Mode::ListGames { .. } => list_games(maxima_arc.clone()).await,
+        Mode::Status | Mode::Login { .. } | Mode::Logout => Ok(()),
+        Mode::InstallInfo { slug } => machine::install_info(maxima_arc.clone(), &slug).await,
+        Mode::Install { slug, path } => machine::install(maxima_arc.clone(), &slug, path).await,
         Mode::LocateGame { path } => locate_game(maxima_arc.clone(), &path).await,
         Mode::CloudSync { game_slug, write } => {
             do_cloud_sync(maxima_arc.clone(), &game_slug, write).await

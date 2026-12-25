@@ -11,7 +11,6 @@ use std::{
 use flate2::read::GzDecoder;
 use lazy_static::lazy_static;
 use log::{info, warn};
-use regex::Regex;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tar::Archive;
@@ -23,13 +22,57 @@ use tokio::{
 use xz2::read::XzDecoder;
 
 use crate::util::{
-    github::{fetch_github_release, fetch_github_releases, github_download_asset, GithubRelease},
     native::{maxima_dir, DownloadError, NativeError, SafeParent, SafeStr, WineError},
     registry::RegistryError,
 };
 
-lazy_static! {
-    static ref PROTON_PATTERN: Regex = Regex::new(r"GE-Proton\d+-\d+\.tar\.gz").unwrap();
+// Pinned downloads: the exact Proton and runtimes this build starts games with, each checked against its sha256
+// before it is unpacked. Nothing is taken from a "latest" lookup, so an upstream release can't change or break a
+// working setup. To move to a newer one, bump the version, URL and sha256 together.
+const PROTON_TAG: &str = "GE-Proton11-19";
+const PROTON_URL: &str = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-19/GE-Proton11-19-x86_64.tar.gz";
+const PROTON_SHA256: &str = "84f8a906b3bf0597489050ddc709f205ba13668debeb412e26c921675b877f9f";
+
+struct PinnedRuntime {
+    name: &'static str,
+    // stored in dependency-versions.toml; these were Lutris's created_at stamps for the same files
+    version: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+}
+
+const RUNTIMES: [PinnedRuntime; 2] = [
+    PinnedRuntime {
+        name: "umu",
+        version: "2026-07-25T07:36:48.062547Z",
+        url: "https://github.com/Open-Wine-Components/umu-launcher/releases/download/1.4.4/umu-launcher-1.4.4-zipapp.tar",
+        sha256: "eb590691841f7fad3fc3ad8fd5db4ccb87849fe7948e62b28ece7a4ee48cc851",
+    },
+    PinnedRuntime {
+        name: "eac_runtime",
+        version: "2024-01-14T19:38:26.671443Z",
+        url: "https://github.com/lutris/buildbot/releases/download/2022.06.23/eac_runtime-20240114.tar.xz",
+        sha256: "8c711a3dd0906fdedd2fdcdedc7b33e09eff5aa22fe2b2dffcc046f02e194957",
+    },
+];
+
+fn download_pinned(name: &str, url: &str, sha256: &str) -> Result<Vec<u8>, NativeError> {
+    let res = match ureq::get(url).set("User-Agent", "ArmchairDevelopers/Maxima").call() {
+        Err(err) => return Err(NativeError::Download(DownloadError::Request1(err))),
+        Ok(res) => res,
+    };
+    if res.status() != StatusCode::OK {
+        return Err(NativeError::Download(DownloadError::Http(name.to_string())));
+    }
+    let mut body: Vec<u8> = vec![];
+    res.into_reader().read_to_end(&mut body)?;
+    let got = hex::encode(ring::digest::digest(&ring::digest::SHA256, &body));
+    if got != sha256 {
+        return Err(NativeError::Download(DownloadError::Http(format!(
+            "{name} does not match its pinned sha256"
+        ))));
+    }
+    Ok(body)
 }
 
 // A Proton verb to use
@@ -112,29 +155,18 @@ pub(crate) async fn check_wine_validity() -> Result<bool, NativeError> {
         return Ok(false);
     }
 
-    let version = versions()?.proton;
-
-    let release = get_wine_release();
-    if let Err(err) = release {
-        if !version.is_empty() {
-            warn!("Failed to check wine release, rate limited?");
-            return Ok(true);
-        }
-
-        return Err(NativeError::Wine(err));
-    }
-
-    Ok(version == release?.tag_name)
+    Ok(versions()?.proton == PROTON_TAG)
 }
 
 pub(crate) async fn get_lutris_runtimes() -> Result<Vec<LutrisRuntime>, WineError> {
-    let client = reqwest::Client::builder()
-        .user_agent("ArmchairDevelopers/Maxima")
-        .build()?;
-    let res = client.get("https://lutris.net/api/runtimes").send().await?;
-    let res = res.error_for_status()?;
-    let data = res.json().await?;
-    Ok(data)
+    Ok(RUNTIMES
+        .iter()
+        .map(|r| LutrisRuntime {
+            name: r.name.to_string(),
+            created_at: r.version.to_string(),
+            url: r.url.to_string(),
+        })
+        .collect())
 }
 
 pub(crate) async fn check_runtime_validity(
@@ -183,20 +215,13 @@ pub(crate) async fn install_runtime(
         }
     };
 
-    let res = match ureq::get(&runtime.url)
-        .set("User-Agent", "ArmchairDevelopers/Maxima")
-        .call()
-    {
-        Err(err) => return Err(NativeError::Download(DownloadError::Request1(err))),
-        Ok(res) => res,
-    };
-
-    if res.status() != StatusCode::OK {
-        return Err(NativeError::Download(DownloadError::Http(key.to_string())));
-    }
-
-    let mut body: Vec<u8> = vec![];
-    res.into_reader().read_to_end(&mut body)?;
+    let pin = RUNTIMES
+        .iter()
+        .find(|r| r.name == key)
+        .ok_or(NativeError::Wine(WineError::UnimplementedRuntime(
+            key.to_string(),
+        )))?;
+    let body = download_pinned(key, pin.url, pin.sha256)?;
 
     if path.exists() {
         remove_dir_all(&path)?;
@@ -218,21 +243,6 @@ pub(crate) async fn install_runtime(
     set_versions(versions)
 }
 
-fn get_wine_release() -> Result<GithubRelease, WineError> {
-    let releases = fetch_github_releases("GloriousEggroll", "proton-ge-custom")?;
-
-    let mut release = None;
-    for r in releases {
-        if r.tag_name.ends_with("LoL") {
-            continue;
-        }
-
-        release = Some(r);
-        break;
-    }
-
-    release.ok_or(WineError::Fetch)
-}
 
 pub async fn run_wine_command<I: IntoIterator<Item = T>, T: AsRef<OsStr>>(
     arg: T,
@@ -305,25 +315,18 @@ pub async fn run_wine_command<I: IntoIterator<Item = T>, T: AsRef<OsStr>>(
 }
 
 pub(crate) async fn install_wine() -> Result<(), NativeError> {
-    let release = get_wine_release()?;
-    let asset = match release
-        .assets
-        .iter()
-        .find(|x| PROTON_PATTERN.captures(&x.name).is_some())
-    {
-        Some(asset) => asset,
-        None => return Err(NativeError::Wine(WineError::Fetch)),
-    };
+    info!("Downloading {PROTON_TAG}...");
+    let body = download_pinned(PROTON_TAG, PROTON_URL, PROTON_SHA256)?;
 
     let dir = maxima_dir()?.join("downloads");
     create_dir_all(&dir)?;
 
-    let path = dir.join(&asset.name);
-    github_download_asset(asset, &path)?;
+    let path = dir.join(format!("{PROTON_TAG}-x86_64.tar.gz"));
+    std::fs::write(&path, body)?;
     extract_wine(&path)?;
 
     let mut versions = versions()?;
-    versions.proton = release.tag_name;
+    versions.proton = PROTON_TAG.to_string();
     set_versions(versions)?;
 
     if let Err(err) = remove_file(&path) {

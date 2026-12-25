@@ -478,6 +478,8 @@ impl Maxima {
                         let result = lock.sync_files().await;
                         if let Err(err) = result {
                             error!("Failed to write to CloudSync: {}", err);
+                        } else {
+                            info!("Cloud save uploaded");
                         }
 
                         lock.release().await.ok();

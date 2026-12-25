@@ -253,6 +253,19 @@ impl AuthStorage {
         Ok(())
     }
 
+    /// Forget the selected account and persist that.
+    pub fn logout(&mut self) -> Result<(), TokenError> {
+        if let Some(selected) = self.selected.take() {
+            self.accounts.remove(&selected);
+        }
+
+        if self.can_save {
+            self.save()?;
+        }
+
+        Ok(())
+    }
+
     pub async fn logged_in(&mut self) -> Result<bool, AuthError> {
         Ok(match self.current() {
             Some(account) => account.validate().await?,

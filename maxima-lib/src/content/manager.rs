@@ -1,15 +1,15 @@
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
 };
 
 use derive_builder::Builder;
 use derive_getters::Getters;
 use futures::StreamExt;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -89,6 +89,8 @@ pub enum DownloaderError {
     EntrySize { requested: u64, entry: usize },
     #[error("unsupported compression type `{0:?}`")]
     CompressionType(CompressionType),
+    #[error("{0} file(s) failed to download")]
+    FilesFailed(usize),
 }
 
 impl DownloadQueue {
@@ -133,6 +135,11 @@ pub struct GameDownloader {
     total_count: usize,
     total_bytes: usize,
     notify: Arc<Notify>,
+
+    /// Set once the download task has returned, whether it worked or not.
+    ended: Arc<AtomicBool>,
+    failed_files: Arc<AtomicUsize>,
+    error: Arc<Mutex<Option<String>>>,
 }
 
 impl GameDownloader {
@@ -171,6 +178,9 @@ impl GameDownloader {
             total_count,
             total_bytes,
             notify: Arc::new(Notify::new()),
+            ended: Arc::new(AtomicBool::new(false)),
+            failed_files: Arc::new(AtomicUsize::new(0)),
+            error: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -178,6 +188,9 @@ impl GameDownloader {
         let (downloader_arc, entries, cancel_token, completed_bytes, notify) =
             self.prepare_download_vars();
         let total_count = self.total_count;
+        let ended = self.ended.clone();
+        let failed_files = self.failed_files.clone();
+        let error_slot = self.error.clone();
         tokio::spawn(async move {
             let dl = GameDownloader::start_downloads(
                 total_count,
@@ -186,11 +199,16 @@ impl GameDownloader {
                 cancel_token,
                 completed_bytes,
                 notify,
+                failed_files,
             )
             .await;
             if let Err(err) = dl {
-                error!("Error when downloading!: `{:?}", err)
+                error!("Error when downloading!: `{:?}", err);
+                if let Ok(mut slot) = error_slot.lock() {
+                    *slot = Some(err.to_string());
+                }
             }
+            ended.store(true, Ordering::SeqCst);
         });
     }
 
@@ -219,6 +237,7 @@ impl GameDownloader {
         cancel_token: CancellationToken,
         completed_bytes: Arc<AtomicUsize>,
         notify: Arc<Notify>,
+        failed_files: Arc<AtomicUsize>,
     ) -> Result<(), DownloaderError> {
         let mut handles = Vec::with_capacity(total_count);
 
@@ -228,23 +247,45 @@ impl GameDownloader {
 
             let cancel_token = cancel_token.clone();
             let completed_bytes = completed_bytes.clone();
+            let failed_files = failed_files.clone();
 
             handles.push(async move {
                 if ele.name().contains("Cleanup") {
                     info!("Ele: {:?}", ele);
                 }
 
-                tokio::select! {
-                    result = downloader.download_single_file(&ele, Some(Box::new(move |bytes| {
-                        completed_bytes.fetch_add(bytes, Ordering::SeqCst);
-                    }))) => {
-                        if let Err(err) = result {
-                            error!("File download failed: {}", err);
+                // A CDN connection can drop mid-file ("connection closed before message completed"): try the file again
+                // a few times, each with a fresh request and decoder, before counting it as failed.
+                let attempts = 4;
+                for attempt in 1..=attempts {
+                    // Bytes this attempt reported: taken back off the total if it fails, so a retried file is not
+                    // counted twice (is_done() compares the count with the archive's size).
+                    let attempt_bytes = Arc::new(AtomicUsize::new(0));
+                    let (completed, mine) = (completed_bytes.clone(), attempt_bytes.clone());
+                    let result = tokio::select! {
+                        result = downloader.download_single_file(&ele, Some(Box::new(move |bytes| {
+                            completed.fetch_add(bytes, Ordering::SeqCst);
+                            mine.fetch_add(bytes, Ordering::SeqCst);
+                        }))) => result,
+                        _ = cancel_token.cancelled() => {
+                            info!("Download of {} cancelled", ele.name());
+                            break;
+                        },
+                    };
+                    if result.is_err() {
+                        completed_bytes.fetch_sub(attempt_bytes.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                    match result {
+                        Ok(_) => break,
+                        Err(err) if attempt < attempts => {
+                            warn!("File download failed (attempt {}/{}), retrying: {}", attempt, attempts, err);
+                            tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
                         }
-                    },
-                    _ = cancel_token.cancelled() => {
-                        info!("Download of {} cancelled", ele.name());
-                    },
+                        Err(err) => {
+                            error!("File download failed: {}", err);
+                            failed_files.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
                 }
             });
         }
@@ -256,10 +297,24 @@ impl GameDownloader {
 
         let path = downloader_arc.path();
 
+        if cancel_token.is_cancelled() {
+            return Ok(());
+        }
+
+        let failed = failed_files.load(Ordering::SeqCst);
+        if failed > 0 {
+            return Err(DownloaderError::FilesFailed(failed));
+        }
+
         info!("Files downloaded, running touchup...");
         let manifest = manifest::read(path.join(MANIFEST_RELATIVE_PATH)).await?;
 
-        manifest.run_touchup(path).await?;
+        // EA's Touchup.exe (redistributables, moving the locale's files into place) can end non-zero over a file the
+        // package itself never had (Peggle: POST/en_US/properties/default.xml), with the game complete otherwise.
+        // Report it and finish, rather than leave a complete download marked as failed.
+        if let Err(err) = manifest.run_touchup(path).await {
+            warn!("Touchup did not finish cleanly (the game's files are in place): {}", err);
+        }
         info!("Installation finished!");
 
         completed_bytes.fetch_add(1, Ordering::SeqCst);
@@ -284,6 +339,20 @@ impl GameDownloader {
     pub fn percentage_done(&self) -> f64 {
         let completed = self.completed_bytes.load(Ordering::SeqCst);
         (completed as f64 / self.total_bytes as f64) * 100.0
+    }
+
+    /// True once the download task has returned. If `is_done()` is still false
+    /// at that point the install did not complete, see `error()`.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    pub fn failed_files(&self) -> usize {
+        self.failed_files.load(Ordering::SeqCst)
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|e| e.clone())
     }
 
     pub fn bytes_downloaded(&self) -> usize {

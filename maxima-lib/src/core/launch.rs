@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose, Engine};
 use derive_getters::Getters;
-use log::{error, info};
+use log::{error, info, warn};
 use std::{env, fmt::Display, path::PathBuf, sync::Arc};
 use tokio::{
     process::{Child, Command},
@@ -247,7 +247,14 @@ pub async fn start_game(
                     offer.offer().display_name()
                 );
 
-                request_and_save_license(&auth, &content_id, path.to_owned().into()).await?;
+                // A refused request (EA limits how often a game may ask) never stops a game that still has a licence.
+                if let Err(err) = request_and_save_license(&auth, &content_id, path.to_owned().into()).await {
+                    if crate::ooa::saved_license(&content_id).await.is_some() {
+                        warn!("License request failed, starting with the saved license: {}", err);
+                    } else {
+                        return Err(err.into());
+                    }
+                }
             } else {
                 info!("Existing game license is still valid, not updating");
             }

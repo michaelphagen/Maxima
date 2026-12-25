@@ -18,10 +18,9 @@ use super::{
     auth::storage::LockedAuthStorage, endpoints::API_CLOUDSYNC, launch::LaunchMode,
     library::OwnedOffer,
 };
-use crate::util::native::{NativeError, SafeParent, SafeStr};
+use crate::util::native::{maxima_dir, NativeError, SafeParent, SafeStr};
 use derive_getters::Getters;
-use futures::StreamExt;
-use log::{debug, error};
+use log::{debug, error, info, warn};
 use reqwest::{Client, ClientBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,7 +31,7 @@ use std::{
 use thiserror::Error;
 use tokio::{
     fs::{File, OpenOptions},
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
 };
 
 const AUTH_HEADER: &str = "X-Origin-AuthToken";
@@ -67,6 +66,57 @@ pub enum CloudSyncError {
     NoConfig(String),
     #[error("cannot cloudsync when logged out")]
     NotSignedIn,
+    #[error("{0} CloudSync file(s) failed to upload")]
+    Upload(usize),
+}
+
+// When each save file was last in step with the cloud (downloaded or uploaded): a local file changed after that is
+// newer than the cloud's copy. The cloud manifest has no times, so this is how "newer wins" is decided.
+const SYNC_TIMES_FILE: &str = "cloudsync-times.json";
+
+fn sync_times() -> HashMap<String, u64> {
+    maxima_dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join(SYNC_TIMES_FILE)).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn mark_synced(paths: &[PathBuf]) {
+    let mut times = sync_times();
+    let now = unix_now();
+    for p in paths {
+        times.insert(p.to_string_lossy().to_string(), now);
+    }
+    if let Ok(d) = maxima_dir() {
+        if let Ok(text) = serde_json::to_string(&times) {
+            let _ = std::fs::write(d.join(SYNC_TIMES_FILE), text);
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn modified_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// `<file>.<tag>-<unix time>.bak` next to the save, for the copy that lost a conflict.
+fn backup_path(path: &Path, tag: &str) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{}-{}.bak", tag, unix_now()));
+    path.with_file_name(name)
 }
 
 pub enum CloudSyncLockMode {
@@ -271,22 +321,40 @@ impl<'a> CloudSyncLock<'a> {
     async fn sync_read_files(&self) -> Result<(), CloudSyncError> {
         let mut value = CloudSyncRequests::default();
 
+        // Where each requested file goes: the save itself (cloud wins), or a backup beside it (the local save is newer
+        // than its last sync, so it stays and is uploaded when the game exits).
         let mut paths = HashMap::new();
+        let times = sync_times();
         for i in 0..self.manifest.file.len() {
             let local_path = &self.manifest.file[i].local_name;
             let path = substitute_paths(local_path)?;
 
-            let file = OpenOptions::new().read(true).open(path.clone()).await;
-
-            let md5 = if let Ok(file) = file {
-                let md5 = calc_file_md5(file, HashMode::Hex).await?;
-                if let Some(_) = self.manifest.file_by_md5(&md5) {
-                    debug!("Skipping CloudSync read {}", &path.display());
-                    continue;
+            let dest = match OpenOptions::new().read(true).open(path.clone()).await {
+                // Not here (a new device, or deleted): take the cloud's copy.
+                Err(_) => path.clone(),
+                Ok(file) => {
+                    let base62 = calc_file_md5(file, HashMode::Base62).await?;
+                    if self.manifest.file[i].attr_md5.as_deref() == Some(base62.as_str()) {
+                        debug!("Skipping CloudSync read {}", &path.display());
+                        continue;
+                    }
+                    let synced = times.get(&path.to_string_lossy().to_string()).copied();
+                    let local_newer = match (modified_secs(&path), synced) {
+                        (Some(m), Some(t)) => m > t + 2,
+                        _ => false,
+                    };
+                    if local_newer {
+                        let keep = backup_path(&path, "cloud");
+                        warn!("Local save {} is newer than the cloud's: keeping it, cloud copy saved as {}",
+                            path.display(), keep.display());
+                        keep
+                    } else {
+                        let keep = backup_path(&path, "local");
+                        tokio::fs::copy(&path, &keep).await?;
+                        info!("Cloud save replaces {}; the local copy is kept as {}", path.display(), keep.display());
+                        path.clone()
+                    }
                 }
-                md5
-            } else {
-                continue;
             };
 
             value.request.push(CloudSyncRequest {
@@ -297,7 +365,7 @@ impl<'a> CloudSyncLock<'a> {
                 md5: None,
             });
 
-            paths.insert(i.to_string(), path);
+            paths.insert(i.to_string(), (path, dest, self.manifest.file[i].attr_size.clone()));
         }
 
         if value.request.is_empty() {
@@ -320,9 +388,10 @@ impl<'a> CloudSyncLock<'a> {
         let text = res.text().await?;
         let authorizations: CloudSyncAuthorizationResponses = quick_xml::de::from_str(&text)?;
 
+        let mut synced = Vec::new();
         for i in 0..authorizations.request.len() {
             let auth_req = &authorizations.request[i];
-            let mut req = self.client.get(&auth_req.url);
+            let req = self.client.get(&auth_req.url);
             let res = req.send().await?;
             if !res.status().is_success() {
                 // If the request is invalid, S3 will return an error *and* include that error in the body.
@@ -336,26 +405,26 @@ impl<'a> CloudSyncLock<'a> {
                 continue;
             }
 
-            let path = paths.get(&auth_req.attr_id).unwrap();
+            let (path, dest, size) = paths.get(&auth_req.attr_id).unwrap();
+            let body = res.bytes().await?;
+            if size.parse::<usize>().ok() != Some(body.len()) {
+                error!("CloudSync file for {:?} is {} bytes, the manifest says {}: not saved", path, body.len(), size);
+                continue;
+            }
 
-            debug!(
-                "Downloaded CloudSync file [{:?}, {} bytes]",
-                path, self.manifest.file[i].attr_size
-            );
-
-            tokio::fs::create_dir_all(path.safe_parent()?).await?;
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .open(path)
-                .await?;
-
-            let mut body = res.bytes_stream();
-            while let Some(item) = body.next().await {
-                let chunk = item?;
-                file.write_all(&chunk).await?;
+            // Written beside it and moved in, so a failed download never leaves half a save.
+            tokio::fs::create_dir_all(dest.safe_parent()?).await?;
+            let mut tmp_name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            tmp_name.push(".maxima-part");
+            let tmp = dest.with_file_name(tmp_name);
+            tokio::fs::write(&tmp, &body).await?;
+            tokio::fs::rename(&tmp, dest).await?;
+            debug!("Downloaded CloudSync file [{:?}, {} bytes]", dest, body.len());
+            if dest == path {
+                synced.push(path.clone());
             }
         }
+        mark_synced(&synced);
 
         Ok(())
     }
@@ -403,8 +472,13 @@ impl<'a> CloudSyncLock<'a> {
             let file = OpenOptions::new().read(true).open(path.clone()).await?;
 
             let md5 = calc_file_md5(file.try_clone().await?, HashMode::Hex).await?;
+            let file = OpenOptions::new().read(true).open(path.clone()).await?;   // fresh: the hash read to the end
             let base62 = calc_file_md5(file.try_clone().await?, HashMode::Base62).await?;
-            if let Some(file) = self.manifest.file_by_md5(&md5) {
+            let file = OpenOptions::new().read(true).open(path.clone()).await?;
+            // MAXIMA_CLOUDSYNC_FORCE uploads even what the manifest says is already there (repairs a cloud copy an
+            // older build uploaded wrongly while recording the right hash).
+            let force = std::env::var_os("MAXIMA_CLOUDSYNC_FORCE").is_some();
+            if let Some(file) = self.manifest.file_by_md5(&base62).filter(|_| !force) {
                 debug!("Skipping CloudSync write {}", &path.display());
                 skipped.push(file);
                 continue;
@@ -489,6 +563,7 @@ impl<'a> CloudSyncLock<'a> {
         let text = res.error_for_status()?.text().await?;
         let authorizations: CloudSyncAuthorizationResponses = quick_xml::de::from_str(&text)?;
 
+        let mut failed = 0;
         for i in 0..authorizations.request.len() {
             let auth_req = &authorizations.request[i];
             let mut req = self.client.put(&auth_req.url);
@@ -497,9 +572,9 @@ impl<'a> CloudSyncLock<'a> {
             }
 
             let length = match &data[&i] {
-                WriteData::File { file, .. } => {
-                    let mut buffer = vec![0; file.metadata().await?.len() as usize];
-                    file.try_clone().await?.read_to_end(&mut buffer).await?;
+                WriteData::File { name, .. } => {
+                    // the whole file from its start (a shared handle may sit at its end after hashing)
+                    let buffer = tokio::fs::read(substitute_paths(name)?).await?;
 
                     let len = buffer.len();
                     req = req.body(buffer);
@@ -522,6 +597,7 @@ impl<'a> CloudSyncLock<'a> {
                     res.status(),
                     res.text().await?
                 );
+                failed += 1;
                 continue;
             }
 
@@ -531,6 +607,10 @@ impl<'a> CloudSyncLock<'a> {
             );
         }
 
+        if failed > 0 {
+            return Err(CloudSyncError::Upload(failed));
+        }
+        mark_synced(&self.allowed_files);
         Ok(())
     }
 }

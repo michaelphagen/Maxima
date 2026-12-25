@@ -332,31 +332,24 @@ impl<'a> EntryDownloadRequest<'a> {
     }
 
     async fn download(&mut self) -> Result<(), DownloadError> {
-        let mut tries = 0;
-        while tries < 5 {
-            // State serialization is disabled for now.
-            //let start = self.decoder.write_in_pos() as i64;
-
-            let start = 0;
-
-            debug!(
-                "Downloading {} from {} to {} ({})",
-                self.entry.name(),
-                start,
-                self.entry.compressed_size(),
-                self.entry.uncompressed_size()
-            );
-            let end = *self.entry.compressed_size();
-
-            let result = self.download_range(start, end).await;
-            if result.is_ok() {
-                break;
-            }
-
-            tries += 1;
+        // One attempt per request: the decoder has already written whatever arrived before a failure, so a retry
+        // here would append to a half-written file. The caller retries the whole file with a fresh decoder, and a
+        // file that never arrives is reported (it used to be dropped silently, leaving the game without it).
+        debug!(
+            "Downloading {} (compressed {}, uncompressed {})",
+            self.entry.name(),
+            self.entry.compressed_size(),
+            self.entry.uncompressed_size()
+        );
+        let end = *self.entry.compressed_size();
+        match self.download_range(0, end).await {
+            Ok(()) => Ok(()),
+            Err(DownloaderError::Download(err)) => Err(err),
+            Err(err) => Err(DownloadError::ChunkCopy {
+                entry: self.entry.name().clone(),
+                error: std::io::Error::other(err.to_string()),
+            }),
         }
-
-        Ok(())
     }
 
     /// End is not inclusive

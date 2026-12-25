@@ -56,6 +56,8 @@ pub struct License {
     pub game_token: Option<String>,
     pub grant_time: String,
     pub start_time: String,
+    // The game rewrites its licence without the nonce, so a saved licence may lack one.
+    #[serde(default)]
     pub nonce: String,
 }
 
@@ -172,24 +174,26 @@ pub enum LicenseAuth {
     Direct(String, String),
 }
 
+/// The saved licence for content_id: <id>.dlf (which the game may rewrite), else the <id>_cached.dlf copy.
+pub async fn saved_license(content_id: &str) -> Option<License> {
+    let dir = get_license_dir().ok()?;
+    for name in [format!("{}.dlf", content_id), format!("{}_cached.dlf", content_id)] {
+        let Ok(bytes) = tokio::fs::read(dir.join(&name)).await else { continue };
+        if bytes.len() <= 65 {
+            continue;
+        }
+        match decrypt_license(&bytes[65..]) {
+            Ok(license) => return Some(license),
+            Err(err) => warn!("Could not read the saved game license {name}: {err}"),
+        }
+    }
+    None
+}
+
 pub async fn needs_license_update(content_id: &str) -> Result<bool, LicenseError> {
-    let path = get_license_dir()?.join(format!("{}.dlf", content_id));
-    if !path.exists() {
+    let Some(license) = saved_license(content_id).await else {
         return Ok(true);
-    }
-
-    let bytes = tokio::fs::read(path).await;
-    if bytes.is_err() {
-        return Ok(true);
-    }
-
-    let license = decrypt_license(&bytes?[65..]);
-    if license.is_err() {
-        warn!("Failed to decrypt game license when checking for update");
-        return Ok(true);
-    }
-
-    let license = license?;
+    };
 
     // Not actually sure how long licenses last, two weeks is a guesstimate
     let date: DateTime<Utc> = license.start_time.parse()?;
@@ -377,4 +381,25 @@ pub fn get_license_dir() -> Result<PathBuf, NativeError> {
     create_dir_all(&path)?;
 
     Ok(PathBuf::from(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><License xmlns=\"http://ea.com/license\">\
+        <CipherKey>k</CipherKey><MachineHash>m</MachineHash><ContentId>c</ContentId><UserId>u</UserId>\
+        <GrantTime>2026-12-25T03:29:45Z</GrantTime><StartTime>2026-12-25T03:29:45Z</StartTime>";
+
+    #[test]
+    fn reads_the_license_the_game_rewrote_without_a_nonce() {
+        let license = decrypt_license(&encrypt_license(&format!("{XML}</License>")).unwrap()).unwrap();
+        assert_eq!((license.content_id.as_str(), license.nonce.as_str()), ("c", ""));
+    }
+
+    #[test]
+    fn still_reads_a_license_with_its_nonce() {
+        let license = decrypt_license(&encrypt_license(&format!("{XML}<Nonce>n</Nonce></License>")).unwrap()).unwrap();
+        assert_eq!(license.nonce, "n");
+    }
 }
