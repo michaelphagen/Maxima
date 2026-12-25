@@ -194,8 +194,9 @@ async fn main() {
                 format!("{}: {}", message, cause)
             };
             machine::emit_error("failed", &message);
-            std::process::exit(1);
         }
+        // Non-zero for every failed command, so a launcher can tell a launch that never started from a game that ran.
+        std::process::exit(1);
     }
 }
 

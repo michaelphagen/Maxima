@@ -55,6 +55,8 @@ pub enum LaunchError {
     #[error(transparent)]
     Token(#[from] TokenError),
 
+    #[error("the cloud save could not be downloaded, so the game was not started: {0}")]
+    CloudSyncPull(String),
     #[error("no offer was found for id `{0}`")]
     NoOfferFound(String),
     #[error("offline mode is not yet supported")]
@@ -262,24 +264,29 @@ pub async fn start_game(
             if options.cloud_saves && offer.offer().has_cloud_save() {
                 info!("Syncing with cloud save...");
 
-                let result = maxima
+                // A game never starts on a save the pull could not bring down: a failed lock or download stops
+                // the launch. A game with no cloud save yet (a first play) has an empty manifest, which syncs fine.
+                let lock = match maxima
                     .cloud_sync()
                     .obtain_lock(offer, CloudSyncLockMode::Read)
-                    .await;
-                if let Err(err) = result {
-                    error!("Failed to obtain CloudSync read lock: {}", err);
-                } else {
-                    let lock = result?;
-
-                    let result = lock.sync_files().await;
-                    if let Err(err) = result {
-                        error!("Failed to sync cloud save: {}", err);
-                    } else {
-                        info!("Cloud save synced");
+                    .await
+                {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        error!("Failed to obtain CloudSync read lock: {}", err);
+                        return Err(LaunchError::CloudSyncPull(err.to_string()));
                     }
+                };
 
-                    lock.release().await?;
+                let result = lock.sync_files().await;
+                if let Err(err) = lock.release().await {
+                    warn!("Failed to release CloudSync read lock: {}", err);
                 }
+                if let Err(err) = result {
+                    error!("Failed to sync cloud save: {}", err);
+                    return Err(LaunchError::CloudSyncPull(err.to_string()));
+                }
+                info!("Cloud save synced");
             }
         }
         LaunchMode::OnlineOffline(_, ref persona, ref password) => {
@@ -460,4 +467,18 @@ pub fn parse_arguments(input: &str) -> Vec<String> {
     }
 
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_cloud_pull_says_the_game_was_not_started() {
+        let err = LaunchError::CloudSyncPull("HTTP 503".to_owned());
+        assert_eq!(
+            err.to_string(),
+            "the cloud save could not be downloaded, so the game was not started: HTTP 503"
+        );
+    }
 }
